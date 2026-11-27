@@ -176,6 +176,73 @@ function frasesDesdeSegmentos(segmentos, duracion) {
   return frases;
 }
 
+// ── Empalmes entre tramos ──
+// Si una frase empieza justo en el límite entre dos tramos (0:45, 1:05, 1:25…) y cada tramo la pone a
+// un lado distinto del límite, transformers.js no la reconoce en el tramo siguiente y la escribe dos
+// veces: cortada al final del primer tramo («…que le ha...») y entera en el segundo. Aquí se quita la
+// copia cortada y se queda la entera. Con una unión normal no cambia nada.
+const PALABRA = (t) => (t ?? '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, '');
+
+// Con tiempo por palabra (Máxima), la copia cortada se nota porque el tiempo vuelve atrás.
+function quitarSolapes(palabras) {
+  const salida = [];
+  palabras.forEach((p, i) => {
+    const ini = p.timestamp?.[0];
+    const previa = salida.at(-1)?.timestamp?.[0];
+    if (Number.isFinite(ini) && Number.isFinite(previa) && ini < previa - 1) {
+      // Fuera lo que cubre el mismo trozo de audio que la copia entera…
+      while (salida.length) {
+        const t = salida.at(-1).timestamp?.[0];
+        if (!(Number.isFinite(t) && t >= ini - 0.15)) break;
+        salida.pop();
+      }
+      // …y lo que quede de la copia cortada un poco adelantado: las mismas palabras con las que empieza la entera.
+      for (let n = Math.min(4, salida.length); n > 0; n--) {
+        const cola = salida.slice(-n);
+        const iguales = cola.every((q, k) => PALABRA(q.text) && PALABRA(q.text) === PALABRA(palabras[i + k]?.text));
+        if (iguales && cola[0].timestamp?.[0] >= ini - 2) {
+          salida.splice(-n);
+          break;
+        }
+      }
+    }
+    salida.push(p);
+  });
+  return salida;
+}
+
+// Con tiempo por frase (Buena y Rápida), la copia cortada es un trozo que empieza junto a un límite y
+// con las mismas palabras que el trozo siguiente. Se quita y el siguiente se queda con su inicio.
+function quitarEmpalmesRepetidos(trozos) {
+  const primer = VENTANA_S - SOLAPE_S;
+  const salto = VENTANA_S - 2 * SOLAPE_S;
+  const junto = (ini) => {
+    if (!Number.isFinite(ini) || ini < primer - 1.5) return false;
+    const limite = primer + Math.round((ini - primer) / salto) * salto;
+    return ini >= limite - 1.5 && ini <= limite + 0.5;
+  };
+  const palabras = (c) => (c.text ?? '').split(/\s+/).map(PALABRA).filter(Boolean);
+  const salida = [];
+  for (let i = 0; i < trozos.length; i++) {
+    const c = trozos[i];
+    const sig = trozos[i + 1];
+    if (sig && junto(c.timestamp?.[0])) {
+      const mias = palabras(c).slice(0, 4);
+      const suyas = palabras(sig).slice(0, 8);
+      const repetida = mias.length >= 2
+        && suyas.some((_, k) => mias.every((w, j) => suyas[k + j] === w));
+      if (repetida) {
+        const ini = Math.min(c.timestamp[0], sig.timestamp?.[0] ?? Infinity);
+        trozos[i + 1] = { ...sig, timestamp: [ini, sig.timestamp?.[1] ?? null] };
+        continue;
+      }
+    }
+    salida.push(c);
+  }
+  return salida;
+}
+// ── fin de empalmes ──
+
 self.onmessage = async ({ data }) => {
   if (data?.tipo !== 'transcribir') return;
   const { id, audio, cfg, idioma } = data;
@@ -211,7 +278,9 @@ self.onmessage = async ({ data }) => {
 
     const duracion = audio.length / MUESTREO;
     const trozos = salida?.chunks?.length ? salida.chunks : [{ text: salida?.text ?? '', timestamp: [0, duracion] }];
-    const segmentos = cfg.palabras ? frasesDesdePalabras(trozos, duracion) : frasesDesdeSegmentos(trozos, duracion);
+    const segmentos = cfg.palabras
+      ? frasesDesdePalabras(quitarSolapes(trozos), duracion)
+      : frasesDesdeSegmentos(quitarEmpalmesRepetidos(trozos), duracion);
     avisar('fin', {
       id,
       segmentos,
